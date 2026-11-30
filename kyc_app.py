@@ -137,8 +137,12 @@ def ai_review(a: Applicant, pep: dict, credit: dict):
             timeout=60,
         )
         r.raise_for_status()
-        record_llm_usage(r.json(), "openai via KrakenD")
-        text, engine = r.json()["choices"][0]["message"]["content"], f"{OPENAI_MODEL} via KrakenD"
+        resp = r.json()
+        record_llm_usage(resp, "openai via KrakenD")
+        # Show the model that ACTUALLY answered (from the response), not the one we asked for.
+        actual = resp.get("model") or "unknown"
+        text = resp["choices"][0]["message"]["content"]
+        engine = f"{actual} via KrakenD (requested: {OPENAI_MODEL})"
     elif OPENAI_KEY:
         r = httpx.post(
             "https://api.openai.com/v1/chat/completions",
@@ -149,8 +153,10 @@ def ai_review(a: Applicant, pep: dict, credit: dict):
             timeout=60,
         )
         r.raise_for_status()
-        record_llm_usage(r.json(), "openai")
-        text, engine = r.json()["choices"][0]["message"]["content"], OPENAI_MODEL
+        resp = r.json()
+        record_llm_usage(resp, "openai")
+        text = resp["choices"][0]["message"]["content"]
+        engine = f"{resp.get('model') or 'unknown'} (requested: {OPENAI_MODEL})"
     elif CLAUDE_KEY:
         r = httpx.post(
             "https://api.anthropic.com/v1/messages",
