@@ -210,7 +210,7 @@ def ensure_model(name, log):
         if waited > 600:
             raise TimeoutError(f"{name} was not ready within 10 minutes")
         if waited % 15 < 3:
-            log(f"Starting {name}... {waited // 60}:{waited % 60:02d}")
+            log(f"Waiting for {name} to be ready... {waited // 60}:{waited % 60:02d}")
         time.sleep(3)
     log(f"{name} is ready")
     return {"model": name, "action": "started", "waited_s": int(time.time() - t)}
