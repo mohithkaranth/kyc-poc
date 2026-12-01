@@ -49,9 +49,6 @@ SA_DIR = "/var/run/secrets/kubernetes.io/serviceaccount"  # the pod's badge (tok
 K8S_API = "https://kubernetes.default.svc"
 JOBS = {}  # job id -> progress and result (kept in memory, fine for a POC)
 
-# GDELT: free global news search (no key). Asks for at most one search every 5 seconds.
-GDELT_URL = os.getenv("GDELT_URL", "https://api.gdeltproject.org/api/v2/doc/doc")
-
 # Fictional news headlines for test names (stands in for a real news feed).
 MOCK_NEWS = {
     "kevin lim": [
@@ -103,8 +100,6 @@ class Applicant(BaseModel):
     net_worth_sgd: float
     # Which checks to run, chosen per case on the form: pep, credit, media, ai
     checks: list[str] = ["pep", "credit", "media", "ai"]
-    # Where adverse-media headlines come from: "mock" (fake list) or "gdelt" (real news)
-    news_source: str = "mock"
 
 
 def step(name, fn):
@@ -141,46 +136,22 @@ def call(url, payload):
     return r.json()
 
 
-def gdelt_news(name: str):
-    """Search real news (last ~3 months, English) for the exact name. Returns [(headline, source)]."""
-    r = httpx.get(GDELT_URL, params={"query": f'"{name}" sourcelang:english', "mode": "artlist",
-                                     "format": "json", "maxrecords": 10, "sort": "datedesc"}, timeout=30)
-    r.raise_for_status()
-    if not r.text.strip():
-        return []  # GDELT returns an empty body when nothing is found
-    try:
-        articles = r.json().get("articles", [])
-    except ValueError:  # GDELT answers errors (e.g. "too many requests") as plain text
-        raise RuntimeError("GDELT said: " + r.text.strip()[:200])
-    seen, out = set(), []
-    for art in articles:
-        title = (art.get("title") or "").strip()
-        if title and title.lower() not in seen:
-            seen.add(title.lower())
-            out.append((title, f"{art.get('domain', '')} {art.get('seendate', '')[:8]}".strip()))
-    return out
-
-
 def adverse_media(a: Applicant):
     """Find news headlines about the applicant and let FinBERT judge each one."""
-    if a.news_source == "gdelt":
-        found = gdelt_news(a.name.strip())
-    else:
-        found = [(h, "mock") for h in MOCK_NEWS.get(a.name.strip().lower(), [])]
-    headlines = [h for h, _ in found]
+    headlines = MOCK_NEWS.get(a.name.strip().lower(), [])
     if not headlines:
-        return {"news_source": a.news_source, "engine": "none (no news found)", "headlines_checked": 0,
+        return {"engine": "none (no news found)", "headlines_checked": 0,
                 "negative": 0, "adverse_media": False, "results": []}
     r = httpx.post(MEDIA_URL, json={"model": "finbert", "input": headlines}, timeout=30)
     r.raise_for_status()
     resp = r.json()
-    results = [{"headline": h, "source": src, "label": d["label"], "confidence": round(max(d["probs"]), 2)}
-               for (h, src), d in zip(found, resp["data"])]
+    results = [{"headline": h, "label": d["label"], "confidence": round(max(d["probs"]), 2)}
+               for h, d in zip(headlines, resp["data"])]
     negative = sum(1 for x in results if x["label"] == "negative")
     span = trace.get_current_span()
     span.set_attribute("gen_ai.response.model", resp.get("model", ""))
     span.set_attribute("kyc.media.negative", negative)
-    return {"news_source": a.news_source, "engine": f"{resp.get('model') or 'unknown'} via KrakenD",
+    return {"engine": f"{resp.get('model') or 'unknown'} via KrakenD",
             "headlines_checked": len(results), "negative": negative,
             "adverse_media": negative > 0, "results": results}
 
@@ -439,7 +410,7 @@ def run_case(a: Applicant, user: dict, log):
         steps.append(step(f"{n()}. Credit bureau check", lambda: call(CREDIT_URL, person)))
         credit = steps[-1]["output"]
     if "media" in run and MEDIA_URL and need_model("media"):
-        log(f"Running adverse media check (news: {a.news_source}, judged by FinBERT)")
+        log("Running adverse media check (FinBERT)")
         steps.append(step(f"{n()}. Adverse media check", lambda: adverse_media(a)))
         media = steps[-1]["output"]
     if "ai" in run and need_model("ai"):
@@ -491,16 +462,13 @@ pre{background:#f3f3f3;padding:12px;white-space:pre-wrap}button{margin-top:14px;
 <span class="ck"><input type="checkbox" id="c_pep" checked> PEP / sanctions</span>
 <span class="ck"><input type="checkbox" id="c_credit" checked> Credit bureau</span>
 <span class="ck"><input type="checkbox" id="c_media" checked> Adverse media (FinBERT)</span>
-<label>News source for adverse media</label>
-<select id="news"><option value="mock">Mock headlines (test names)</option><option value="gdelt">GDELT (real news, last ~3 months)</option></select>
-<span class="ck" style="margin-top:10px"><input type="checkbox" id="c_ai" checked> AI review (Qwen) &ndash; untick to use rules</span>
+<span class="ck"><input type="checkbox" id="c_ai" checked> AI review (Qwen) &ndash; untick to use rules</span>
 <button onclick="go()">Run KYC</button><h3 id="d"></h3>
 <b>Progress</b><pre id="lg"></pre><b>Steps</b><pre id="o"></pre>
 <script>async function go(){document.getElementById('d').textContent='Running...';
 const v=id=>document.getElementById(id).value;
 const b={name:v('name'),country:v('country'),age:parseInt(v('age')),source_of_income:v('soi'),net_worth_sgd:parseFloat(v('nw')),
-checks:['pep','credit','media','ai'].filter(c=>document.getElementById('c_'+c).checked),
-news_source:v('news')};
+checks:['pep','credit','media','ai'].filter(c=>document.getElementById('c_'+c).checked)};
 const r=await fetch('/kyc',{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify(b)});
 const s=await r.json();
 if(!r.ok){document.getElementById('d').textContent='Error '+r.status;document.getElementById('o').textContent=JSON.stringify(s,null,2);return;}
