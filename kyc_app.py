@@ -476,7 +476,7 @@ const t0=Date.now();
 while(true){  // ask the app how the case is going every 2 seconds
   await new Promise(ok=>setTimeout(ok,2000));
   const job=await (await fetch('/kyc/jobs/'+s.job_id)).json();
-  document.getElementById('lg').textContent=(job.log||[]).join('\n');
+  document.getElementById('lg').textContent=(job.log||[]).join('\\n');
   if(job.status!=='done'){document.getElementById('d').textContent='Running... '+Math.round((Date.now()-t0)/1000)+'s';continue;}
   const j=job.result;
   document.getElementById('d').textContent='Decision: '+j.decision+'  (checked by '+(j.checked_by||'')+')';
