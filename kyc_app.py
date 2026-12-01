@@ -4,7 +4,9 @@ import json
 import os
 import secrets
 import socket
+import threading
 import time
+import uuid
 from urllib.parse import urlencode
 
 import httpx
@@ -39,6 +41,14 @@ CREDIT_URL = os.getenv("CREDIT_URL", "http://mock-credit:8080/report")
 # Adverse media check: FinBERT on OpenShift AI, reached through KrakenD.
 # The step is switched on only when MEDIA_URL is set.
 MEDIA_URL = os.getenv("MEDIA_URL", "")
+# On-demand models: when MODEL_SWAP=true the app starts the model a check needs
+# (and stops the other one) because the sandbox only has room for one at a time.
+MODEL_SWAP = os.getenv("MODEL_SWAP", "false").lower() == "true"
+MODEL_FOR = {"media": "finbert", "ai": "qwen-small"}  # check -> model (InferenceService name)
+SA_DIR = "/var/run/secrets/kubernetes.io/serviceaccount"  # the pod's badge (token) lives here
+K8S_API = "https://kubernetes.default.svc"
+JOBS = {}  # job id -> progress and result (kept in memory, fine for a POC)
+
 # Fictional news headlines for test names (stands in for a real news feed).
 MOCK_NEWS = {
     "kevin lim": [
@@ -88,6 +98,8 @@ class Applicant(BaseModel):
     age: int
     source_of_income: str
     net_worth_sgd: float
+    # Which checks to run, chosen per case on the form: pep, credit, media, ai
+    checks: list[str] = ["pep", "credit", "media", "ai"]
 
 
 def step(name, fn):
@@ -142,6 +154,66 @@ def adverse_media(a: Applicant):
     return {"engine": f"{resp.get('model') or 'unknown'} via KrakenD",
             "headlines_checked": len(results), "negative": negative,
             "adverse_media": negative > 0, "results": results}
+
+
+# ---------- On-demand models (talks to the OpenShift API with the pod's badge) ----------
+def k8s(method, path, **kw):
+    token = open(f"{SA_DIR}/token").read()
+    r = httpx.request(method, K8S_API + path, headers={"Authorization": f"Bearer {token}", **kw.pop("headers", {})},
+                      verify=f"{SA_DIR}/ca.crt", timeout=15, **kw)
+    r.raise_for_status()
+    return r.json()
+
+
+def namespace():
+    return open(f"{SA_DIR}/namespace").read().strip()
+
+
+def model_ready(name):
+    isvc = k8s("GET", f"/apis/serving.kserve.io/v1beta1/namespaces/{namespace()}/inferenceservices/{name}")
+    stopped = isvc["metadata"].get("annotations", {}).get("serving.kserve.io/stop") == "true"
+    ready = any(c["type"] == "Ready" and c["status"] == "True" for c in isvc.get("status", {}).get("conditions", []))
+    return ready and not stopped
+
+
+def set_stopped(name, stop: bool):
+    """Flip the same switch as Stop/Start in OpenShift AI."""
+    k8s("PATCH", f"/apis/serving.kserve.io/v1beta1/namespaces/{namespace()}/inferenceservices/{name}",
+        headers={"Content-Type": "application/merge-patch+json"},
+        json={"metadata": {"annotations": {"serving.kserve.io/stop": "true" if stop else "false"}}})
+
+
+def model_pods(name):
+    sel = f"serving.kserve.io/inferenceservice={name}"
+    return k8s("GET", f"/api/v1/namespaces/{namespace()}/pods", params={"labelSelector": sel})["items"]
+
+
+def ensure_model(name, log):
+    """Make sure `name` is running; stop the other model first so it fits in the quota."""
+    t = time.time()
+    if model_ready(name):
+        log(f"{name} is already running")
+        return {"model": name, "action": "already running", "waited_s": 0}
+    for other in set(MODEL_FOR.values()) - {name}:
+        if model_pods(other):
+            log(f"Stopping {other} to free memory...")
+            set_stopped(other, True)
+            while model_pods(other):  # wait until its pod is really gone (memory freed)
+                if time.time() - t > 180:
+                    raise TimeoutError(f"{other} did not stop within 3 minutes")
+                time.sleep(3)
+            log(f"{other} stopped")
+    log(f"Starting {name}... (a few minutes on CPU)")
+    set_stopped(name, False)
+    while not model_ready(name):
+        waited = int(time.time() - t)
+        if waited > 600:
+            raise TimeoutError(f"{name} was not ready within 10 minutes")
+        if waited % 15 < 3:
+            log(f"Starting {name}... {waited // 60}:{waited % 60:02d}")
+        time.sleep(3)
+    log(f"{name} is ready")
+    return {"model": name, "action": "started", "waited_s": int(time.time() - t)}
 
 
 def record_llm_usage(resp: dict, system: str):
@@ -282,21 +354,70 @@ def logout(request: Request):
 
 @app.post("/kyc")
 def kyc(a: Applicant, request: Request):
+    """Start the KYC case in the background and return a job id straight away.
+    (A model swap can take minutes; the browser would give up waiting.)"""
     user = current_user(request)
     if not user:
         return JSONResponse({"detail": "Not logged in"}, 401)
+    job_id = uuid.uuid4().hex[:12]
+    job = JOBS[job_id] = {"status": "running", "log": [], "result": None, "owner": user["username"]}
+    log = lambda msg: job["log"].append(f"{time.strftime('%H:%M:%S')}  {msg}")
+
+    def work():
+        with tracer.start_as_current_span("KYC case"):  # one trace for the whole case
+            try:
+                job["result"] = run_case(a, user, log)
+            except Exception as e:
+                job["result"] = {"decision": "ERROR", "error": str(e), "steps": []}
+            job["status"] = "done"
+    threading.Thread(target=work, daemon=True).start()
+    return {"job_id": job_id}
+
+
+@app.get("/kyc/jobs/{job_id}")
+def kyc_job(job_id: str, request: Request):
+    user = current_user(request)
+    job = JOBS.get(job_id)
+    if not user or not job or job["owner"] != user["username"]:
+        return JSONResponse({"detail": "Not found"}, 404)
+    return job
+
+
+def run_case(a: Applicant, user: dict, log):
     person = {"name": a.name, "country": a.country, "age": a.age}
     steps = [step("1. Intake and validation", lambda: intake(a))]
     if not steps[0]["output"].get("valid"):
+        log("Intake failed")
         return {"decision": "REJECT_INCOMPLETE", "steps": steps, "pod": POD, "checked_by": user["username"]}
-    steps.append(step("2. PEP and sanctions check", lambda: call(PEP_URL, person)))
-    steps.append(step("3. Credit bureau check", lambda: call(CREDIT_URL, person)))
-    pep, credit = steps[1]["output"], steps[2]["output"]
-    media = {}
-    if MEDIA_URL:
-        steps.append(step("4. Adverse media check", lambda: adverse_media(a)))
+    run = set(a.checks)  # only the checks ticked on the form run
+    n = lambda: len(steps) + 1  # number the steps that actually run
+    log("Checks chosen: " + ", ".join(sorted(run)))
+
+    def need_model(check):
+        """Start the model this check needs (if swapping is on). True if it is usable."""
+        if not MODEL_SWAP:
+            return True
+        name = MODEL_FOR[check]
+        steps.append(step(f"{n()}. Model: make sure {name} is running", lambda: ensure_model(name, log)))
+        return steps[-1]["ok"]
+    pep, credit, media = {}, {}, {}
+    if "pep" in run:
+        log("Running PEP and sanctions check")
+        steps.append(step(f"{n()}. PEP and sanctions check", lambda: call(PEP_URL, person)))
+        pep = steps[-1]["output"]
+    if "credit" in run:
+        log("Running credit bureau check")
+        steps.append(step(f"{n()}. Credit bureau check", lambda: call(CREDIT_URL, person)))
+        credit = steps[-1]["output"]
+    if "media" in run and MEDIA_URL and need_model("media"):
+        log("Running adverse media check (FinBERT)")
+        steps.append(step(f"{n()}. Adverse media check", lambda: adverse_media(a)))
         media = steps[-1]["output"]
-    steps.append(step(f"{len(steps) + 1}. AI risk review", lambda: ai_review(a, pep, credit, media)))
+    if "ai" in run and need_model("ai"):
+        log("Running AI risk review (Qwen)")
+        steps.append(step(f"{n()}. AI risk review", lambda: ai_review(a, pep, credit, media)))
+    elif "ai" not in run:  # AI not chosen: decide with simple rules instead
+        steps.append(step(f"{n()}. Rules risk review", lambda: {"engine": "rules", **rules_review(a, pep, credit, media)}))
     review = steps[-1]["output"]
     if not all(s["ok"] for s in steps):
         decision = "MANUAL_REVIEW (a step failed)"
@@ -307,14 +428,16 @@ def kyc(a: Applicant, request: Request):
         if media.get("adverse_media") and decision == "APPROVE":
             decision = "ENHANCED_DUE_DILIGENCE"  # hard rule: negative news always gets a human look
     steps.append({"step": f"{len(steps) + 1}. Decision", "ok": True, "ms": 0, "output": {"decision": decision}})
-    span = trace.get_current_span()  # the span for this whole KYC request
+    log(f"Decision: {decision}")
+    span = trace.get_current_span()  # the span for this whole KYC case
     span.set_attribute("kyc.decision", decision)
     span.set_attribute("kyc.checked_by", user["username"])
     span.set_attribute("kyc.pep_match", bool(pep.get("pep_match")))
     span.set_attribute("kyc.sanctions_match", bool(pep.get("sanctions_match")))
     span.set_attribute("kyc.credit_grade", str(credit.get("grade")))
     span.set_attribute("kyc.adverse_media", bool(media.get("adverse_media")))
-    return {"decision": decision, "steps": steps, "pod": POD, "checked_by": user["username"]}
+    span.set_attribute("kyc.checks_run", ",".join(sorted(run)))
+    return {"decision": decision, "checks_run": sorted(run), "steps": steps, "pod": POD, "checked_by": user["username"]}
 
 
 @app.get("/", response_class=HTMLResponse)
@@ -326,20 +449,35 @@ def home(request: Request):
     return """<!doctype html><html><head><meta charset="utf-8"><title>KYC Workflow POC</title>
 <style>body{font-family:sans-serif;max-width:760px;margin:32px auto;padding:0 16px}
 label{display:block;margin-top:10px;font-weight:600}input{width:100%;padding:6px}
+.ck{display:block;margin:4px 0}.ck input{width:auto;margin-right:6px}
 pre{background:#f3f3f3;padding:12px;white-space:pre-wrap}button{margin-top:14px;padding:8px 16px}</style></head>
 <body><p style="text-align:right">""" + who + """</p><h2>KYC Workflow POC</h2>
-<p>Try real public figures for PEP screening, <b>Bad Debtor</b> for poor credit, or <b>John Tan</b> as a clean case.</p>
+<p>Try real public figures for PEP screening, <b>Bad Debtor</b> for poor credit, <b>Kevin Lim</b> for negative news, or <b>John Tan</b> as a clean case.</p>
 <label>Full name</label><input id="name" value="John Tan">
 <label>Country</label><input id="country" value="SG">
 <label>Age</label><input id="age" type="number" value="41">
 <label>Source of income</label><input id="soi" value="Salaried engineer, SGD 8,500 per month">
 <label>Net worth (SGD)</label><input id="nw" value="450000">
-<button onclick="go()">Run KYC</button><h3 id="d"></h3><pre id="o"></pre>
+<label>Checks to run</label>
+<span class="ck"><input type="checkbox" id="c_pep" checked> PEP / sanctions</span>
+<span class="ck"><input type="checkbox" id="c_credit" checked> Credit bureau</span>
+<span class="ck"><input type="checkbox" id="c_media" checked> Adverse media (FinBERT)</span>
+<span class="ck"><input type="checkbox" id="c_ai" checked> AI review (Qwen) &ndash; untick to use rules</span>
+<button onclick="go()">Run KYC</button><h3 id="d"></h3>
+<b>Progress</b><pre id="lg"></pre><b>Steps</b><pre id="o"></pre>
 <script>async function go(){document.getElementById('d').textContent='Running...';
 const v=id=>document.getElementById(id).value;
-const b={name:v('name'),country:v('country'),age:parseInt(v('age')),source_of_income:v('soi'),net_worth_sgd:parseFloat(v('nw'))};
+const b={name:v('name'),country:v('country'),age:parseInt(v('age')),source_of_income:v('soi'),net_worth_sgd:parseFloat(v('nw')),
+checks:['pep','credit','media','ai'].filter(c=>document.getElementById('c_'+c).checked)};
 const r=await fetch('/kyc',{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify(b)});
-const j=await r.json();
-if(!r.ok){document.getElementById('d').textContent='Error '+r.status;document.getElementById('o').textContent=JSON.stringify(j,null,2);return;}
-document.getElementById('d').textContent='Decision: '+j.decision+'  (checked by '+j.checked_by+')';
-document.getElementById('o').textContent=JSON.stringify(j.steps,null,2);}</script></body></html>"""
+const s=await r.json();
+if(!r.ok){document.getElementById('d').textContent='Error '+r.status;document.getElementById('o').textContent=JSON.stringify(s,null,2);return;}
+const t0=Date.now();
+while(true){  // ask the app how the case is going every 2 seconds
+  await new Promise(ok=>setTimeout(ok,2000));
+  const job=await (await fetch('/kyc/jobs/'+s.job_id)).json();
+  document.getElementById('lg').textContent=(job.log||[]).join('\n');
+  if(job.status!=='done'){document.getElementById('d').textContent='Running... '+Math.round((Date.now()-t0)/1000)+'s';continue;}
+  const j=job.result;
+  document.getElementById('d').textContent='Decision: '+j.decision+'  (checked by '+(j.checked_by||'')+')';
+  document.getElementById('o').textContent=JSON.stringify(j.steps,null,2);break;}}</script></body></html>"""
