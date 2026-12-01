@@ -36,6 +36,23 @@ POD = socket.gethostname()
 # Inside OpenShift, apps reach each other by their service name.
 PEP_URL = os.getenv("PEP_URL", "http://mock-pep:8080/check")
 CREDIT_URL = os.getenv("CREDIT_URL", "http://mock-credit:8080/report")
+# Adverse media check: FinBERT on OpenShift AI, reached through KrakenD.
+# The step is switched on only when MEDIA_URL is set.
+MEDIA_URL = os.getenv("MEDIA_URL", "")
+# Fictional news headlines for test names (stands in for a real news feed).
+MOCK_NEWS = {
+    "kevin lim": [
+        "Kevin Lim's trading firm under investigation for money laundering",
+        "Regulator fines Kevin Lim's company for false accounting",
+        "Kevin Lim's firm wins new logistics contract",
+    ],
+    "john tan": [
+        "John Tan's company posts record quarterly profit",
+        "John Tan's company expands into Malaysia",
+    ],
+    "maria santos": ["Maria Santos faces corruption inquiry over land deals"],
+    "viktor petrov": ["Assets linked to Viktor Petrov frozen under new sanctions"],
+}
 # AI provider: OpenAI is used if OPENAI_API_KEY is set, else Claude if ANTHROPIC_API_KEY is set,
 # else simple rules. Keys come from an OpenShift Secret, never from the code.
 OPENAI_KEY = os.getenv("OPENAI_API_KEY", "")
@@ -107,6 +124,26 @@ def call(url, payload):
     return r.json()
 
 
+def adverse_media(a: Applicant):
+    """Find news headlines about the applicant and let FinBERT judge each one."""
+    headlines = MOCK_NEWS.get(a.name.strip().lower(), [])
+    if not headlines:
+        return {"engine": "none (no news found)", "headlines_checked": 0,
+                "negative": 0, "adverse_media": False, "results": []}
+    r = httpx.post(MEDIA_URL, json={"model": "finbert", "input": headlines}, timeout=30)
+    r.raise_for_status()
+    resp = r.json()
+    results = [{"headline": h, "label": d["label"], "confidence": round(max(d["probs"]), 2)}
+               for h, d in zip(headlines, resp["data"])]
+    negative = sum(1 for x in results if x["label"] == "negative")
+    span = trace.get_current_span()
+    span.set_attribute("gen_ai.response.model", resp.get("model", ""))
+    span.set_attribute("kyc.media.negative", negative)
+    return {"engine": f"{resp.get('model') or 'unknown'} via KrakenD",
+            "headlines_checked": len(results), "negative": negative,
+            "adverse_media": negative > 0, "results": results}
+
+
 def record_llm_usage(resp: dict, system: str):
     """Add standard GenAI details (model, tokens) to the current trace span."""
     span = trace.get_current_span()
@@ -118,14 +155,15 @@ def record_llm_usage(resp: dict, system: str):
     span.set_attribute("gen_ai.usage.output_tokens", usage.get("completion_tokens", 0))
 
 
-def ai_review(a: Applicant, pep: dict, credit: dict):
-    facts = {"applicant": a.model_dump(), "pep_check": pep, "credit_report": credit}
+def ai_review(a: Applicant, pep: dict, credit: dict, media: dict = None):
+    facts = {"applicant": a.model_dump(), "pep_check": pep, "credit_report": credit,
+             "adverse_media": media or "not checked"}
     prompt = (
         "You are a KYC analyst at a Singapore bank. Review this onboarding case and reply "
         "with ONLY a JSON object: {\"risk_level\": \"LOW|MEDIUM|HIGH\", "
         "\"recommendation\": \"APPROVE|ENHANCED_DUE_DILIGENCE|REJECT\", "
         "\"reasons\": [short strings]}. Consider PEP/sanction hits, credit grade and "
-        "defaults, and whether net worth is plausible for the stated source of income.\n\n"
+        "defaults, negative news (adverse media), and whether net worth is plausible for the stated source of income.\n\n"
         + json.dumps(facts)
     )
     if LLM_GATEWAY_URL:
@@ -168,12 +206,12 @@ def ai_review(a: Applicant, pep: dict, credit: dict):
         r.raise_for_status()
         text, engine = r.json()["content"][0]["text"], CLAUDE_MODEL
     else:
-        return {"engine": "rules (no AI key set)", **rules_review(a, pep, credit)}
+        return {"engine": "rules (no AI key set)", **rules_review(a, pep, credit, media)}
     start, end = text.find("{"), text.rfind("}")
     return {"engine": engine, **json.loads(text[start:end + 1])}
 
 
-def rules_review(a, pep, credit):
+def rules_review(a, pep, credit, media=None):
     reasons, level = [], "LOW"
     if pep.get("match_type") == "SANCTION":
         return {"risk_level": "HIGH", "recommendation": "REJECT", "reasons": ["Sanctions match"]}
@@ -181,6 +219,8 @@ def rules_review(a, pep, credit):
         reasons.append("Politically exposed person"); level = "HIGH"
     if credit.get("grade") in ("GG", "HH") or credit.get("defaults", 0) > 0:
         reasons.append("Weak credit history"); level = "HIGH" if level == "HIGH" else "MEDIUM"
+    if (media or {}).get("adverse_media"):
+        reasons.append("Negative news found"); level = "HIGH" if level == "HIGH" else "MEDIUM"
     if a.net_worth_sgd > 5_000_000:
         reasons.append("High net worth: verify source of wealth")
         level = "HIGH" if level == "HIGH" else "MEDIUM"
@@ -252,21 +292,28 @@ def kyc(a: Applicant, request: Request):
     steps.append(step("2. PEP and sanctions check", lambda: call(PEP_URL, person)))
     steps.append(step("3. Credit bureau check", lambda: call(CREDIT_URL, person)))
     pep, credit = steps[1]["output"], steps[2]["output"]
-    steps.append(step("4. AI risk review", lambda: ai_review(a, pep, credit)))
-    review = steps[3]["output"]
+    media = {}
+    if MEDIA_URL:
+        steps.append(step("4. Adverse media check", lambda: adverse_media(a)))
+        media = steps[-1]["output"]
+    steps.append(step(f"{len(steps) + 1}. AI risk review", lambda: ai_review(a, pep, credit, media)))
+    review = steps[-1]["output"]
     if not all(s["ok"] for s in steps):
         decision = "MANUAL_REVIEW (a step failed)"
     elif pep.get("match_type") == "SANCTION":
         decision = "REJECT"  # hard rule: never left to the AI
     else:
         decision = review.get("recommendation", "MANUAL_REVIEW")
-    steps.append({"step": "5. Decision", "ok": True, "ms": 0, "output": {"decision": decision}})
+        if media.get("adverse_media") and decision == "APPROVE":
+            decision = "ENHANCED_DUE_DILIGENCE"  # hard rule: negative news always gets a human look
+    steps.append({"step": f"{len(steps) + 1}. Decision", "ok": True, "ms": 0, "output": {"decision": decision}})
     span = trace.get_current_span()  # the span for this whole KYC request
     span.set_attribute("kyc.decision", decision)
     span.set_attribute("kyc.checked_by", user["username"])
     span.set_attribute("kyc.pep_match", bool(pep.get("pep_match")))
     span.set_attribute("kyc.sanctions_match", bool(pep.get("sanctions_match")))
     span.set_attribute("kyc.credit_grade", str(credit.get("grade")))
+    span.set_attribute("kyc.adverse_media", bool(media.get("adverse_media")))
     return {"decision": decision, "steps": steps, "pod": POD, "checked_by": user["username"]}
 
 
