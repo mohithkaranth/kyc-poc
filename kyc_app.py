@@ -442,6 +442,8 @@ def run_case(a: Applicant, user: dict, log):
         decision = review.get("recommendation", "MANUAL_REVIEW")
         if media.get("adverse_media") and decision == "APPROVE":
             decision = "ENHANCED_DUE_DILIGENCE"  # hard rule: negative news always gets a human look
+        if pep.get("pep_match") and decision == "APPROVE":
+            decision = "ENHANCED_DUE_DILIGENCE"  # hard rule: a PEP is never auto-approved, whatever the AI says
     steps.append({"step": f"{len(steps) + 1}. Decision", "ok": True, "ms": 0, "output": {"decision": decision}})
     log(f"Decision: {decision}")
     span = trace.get_current_span()  # the span for this whole KYC case
