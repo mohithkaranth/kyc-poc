@@ -216,6 +216,21 @@ def ensure_model(name, log):
     return {"model": name, "action": "started", "waited_s": int(time.time() - t)}
 
 
+@app.on_event("startup")
+def stop_all_models():
+    """On app start, switch every model off so the quota starts clean.
+    Stopping deletes the model's pods and deployment; the next Start recreates them fresh
+    (this also clears deployments the sandbox idler left at 0 replicas)."""
+    if not MODEL_SWAP:
+        return
+    for name in set(MODEL_FOR.values()):
+        try:
+            set_stopped(name, True)
+            print(f"startup: {name} switched off", flush=True)
+        except Exception as e:  # never block the app from starting
+            print(f"startup: could not switch off {name}: {e}", flush=True)
+
+
 def record_llm_usage(resp: dict, system: str):
     """Add standard GenAI details (model, tokens) to the current trace span."""
     span = trace.get_current_span()
